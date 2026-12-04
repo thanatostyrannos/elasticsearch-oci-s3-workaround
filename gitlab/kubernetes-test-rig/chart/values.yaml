@@ -334,17 +334,28 @@ churnRig:
   snapshotInterval: "60s"          # --snapshot-interval; SLM's clock, one leak per interval
                                     # once retention bites
   retention: "5m"                  # --retention; how long a snapshot lives before SLM expires it
+                                    # (the "daily" policy in the cleanup coverage test)
+  weeklySnapshotInterval: "2m"     # --weekly-snapshot-interval; a second SLM policy on the same
+                                    # repository standing in for weekly snapshots; "" turns it off
+  weeklyRetention: "10m"           # --weekly-retention; expire_after for that second policy
   retentionCheckInterval: "5m"     # --retention-check-interval; without this the cluster
                                     # default checks once a day at 01:30
   slmCron: ""                      # --slm-cron; explicit cron schedule, overrides snapshotInterval
   ilmPollInterval: "10s"           # --ilm-poll-interval; the cluster default of 10m stalls
                                     # every short-age phase in the policy
   docsPerSecond: 60                # --docs-per-second; ingest rate
+  maxDocs: 108000                  # --max-docs; stop ingest at exactly this many documents (30
+                                    # minutes at 60/s) so the population is known; 0 = no limit
+  ledgerFilePath: "/state/ledger.jsonl"    # --ledger-file; per-bulk record of seq ranges and the
+                                    # backing index each accepted document landed in
   docBytes: 1024                   # --doc-bytes; approximate payload size per document
   shards: 2                        # --shards; primary shards per backing index
   rolloverMaxAge: "24h"            # --rollover-max-age
-  rolloverMaxDocs: 100000000       # --rollover-max-docs
-  frozenMinAge: "2m"               # --frozen-min-age; how long after rollover ILM converts
+  rolloverMaxDocs: 12000           # --rollover-max-docs; with maxDocs 108000 this gives nine
+                                    # backing indices of exactly 12,000 documents each
+  coldMinAge: "1m"                 # --cold-min-age; full-copy searchable snapshot before the
+                                    # frozen partial mount; "" turns the cold phase off
+  frozenMinAge: "3m"               # --frozen-min-age; how long after rollover ILM converts
                                     # an index to a partial searchable snapshot
   deleteMinAge: "10m"              # --delete-min-age; must leave the frozen phase time to finish
   duration: "5h"                   # --duration; how long the script ingests and reports; SLM
@@ -366,6 +377,30 @@ churnRig:
     limits:
       memory: "512Mi"
       ephemeral-storage: "256Mi"
+
+# =========================================================================
+# The cleanup coverage test: python3 cleanup_coverage_test.py
+# =========================================================================
+# Which leak types do Elasticsearch's own _cleanup and snapshot delete remove
+# once the repository moves to the md5 client? Waits for churnRig's fixed
+# --max-docs ingest, then runs its phases (see the script's docstring) and
+# writes every audit and coverage table to outPath. It stops SLM and ILM and
+# re-registers the repository, so it is off unless a lab install turns it on.
+cleanupCoverage:
+  enabled: false
+  repository: "leaktest-repo"      # the churn rig's <prefix>-repo
+  dataStream: "leaktest-stream"    # the churn rig's <prefix>-stream
+  workingClient: "md5"             # S3 client with legacy_content_md5: true (elasticsearch.eck)
+  endpoint: "http://minio:9000"    # S3 endpoint the audit lists, the lab MinIO
+  region: "us-east-1"
+  bucket: "es-snapshots"
+  prefix: "leaktest/"              # the repository's base_path, trailing slash
+  outPath: "/state/cleanup-coverage"
+  ingestWaitMinutes: 120           # give up if the ingest has not completed by then
+  leakSeconds: 600                 # after ingest, let retention strand blobs first
+  drainSeconds: 1500               # final phase: longer than 10m weekly retention plus
+                                    # the ILM delete age
+  activeDeadlineSeconds: 14400
 
 # =========================================================================
 # The loop: python3 reclaim_test_protocol.py

@@ -334,6 +334,37 @@ class RunStateCountsWhatItSendsAndWhatItLoses(TempDirCase):
         state.ingest()
         self.assertEqual(es.calls, [])
 
+    def test_max_docs_caps_the_population_exactly(self):
+        # The deletion check counts against a fixed population. One
+        # document past the cap would make every later total wrong by one.
+        es = FakeEs()
+        es.bulk_response = {"errors": False, "items": []}
+        state = self.state(es, max_docs=5)
+        for _ in range(4):
+            state.ingest()
+        self.assertEqual((state.seq, state.docs_sent, state.ingest_complete),
+                         (5, 5, True))
+
+    def test_the_ledger_records_where_each_accepted_document_went(self):
+        # The ledger is the record a later deletion is proven against, so
+        # it must name the backing index per document and the rejected seqs.
+        es = FakeEs()
+        es.bulk_response = {"errors": True, "items": [
+            {"create": {"status": 201, "_index": ".ds-a-1"}},
+            {"create": {"status": 429, "_index": ".ds-a-1"}},
+            {"create": {"status": 201, "_index": ".ds-a-2"}}]}
+        state = self.state(es, ledger_file=self.path("ledger.jsonl"))
+        state.ingest()
+        state.ledger.close()
+        with open(self.path("ledger.jsonl")) as f:
+            entry = json.loads(f.readline())
+        self.assertEqual(
+            (entry["seq_first"], entry["seq_last"],
+             entry["accepted_by_index"], entry["rejected_seqs"]),
+            (1, 3, {".ds-a-1": 1, ".ds-a-2": 1}, [2]))
+        self.assertEqual(dict(state.accepted_by_index),
+                         {".ds-a-1": 1, ".ds-a-2": 1})
+
     def test_a_frozen_mount_is_not_a_deleted_backing_index(self):
         # A mount renames .ds-X to partial-.ds-X. Reading that as a deletion
         # would fire first_backing_index_deleted on every healthy mount and

@@ -1,0 +1,142 @@
+{{/*
+python3 cleanup_coverage_test.py: measures which leak types Elasticsearch's
+own cleanup removes once it can delete again. It waits for the load
+generator to finish its fixed --max-docs ingest, then freezes SLM and ILM,
+audits, runs _cleanup on the faulty client as a control, moves the
+repository to the md5 client (legacy_content_md5, 9.5.6+), runs _cleanup
+again, deletes one snapshot, checks every index against the ingest ledger,
+lets retention drain, and audits a final time. Every audit, _cleanup answer
+and coverage table lands in cleanupCoverage.outPath on the state volume.
+
+Off by default: it stops SLM and ILM and re-registers the repository, so it
+only belongs on a lab cluster whose repository this chart's rig created.
+*/}}
+{{- if .Values.cleanupCoverage.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "rig.fullname" . }}-cleanup-coverage
+  namespace: {{ include "rig.namespace" . }}
+  annotations:
+    "argocd.argoproj.io/sync-wave": "2"
+  labels:
+    {{- include "rig.labels" . | nindent 4 }}
+    app: {{ include "rig.fullname" . }}-cleanup-coverage
+    rig-component: cleanup-coverage
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: {{ .Values.cleanupCoverage.activeDeadlineSeconds | int64 }}
+  template:
+    metadata:
+      labels:
+        app: {{ include "rig.fullname" . }}-cleanup-coverage
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsUser: {{ .Values.securityContext.runAsUser | int64 }}
+        runAsGroup: {{ .Values.securityContext.runAsGroup | int64 }}
+        fsGroup: {{ .Values.securityContext.fsGroup | int64 }}
+      initContainers:
+        {{- include "rig.sourceInitContainers" . | nindent 8 }}
+        {{- include "rig.credentialStagingInit" (dict "root" . "keys" (list .Values.credentials.keys.credentialsJson .Values.credentials.keys.esPassword)) | nindent 8 }}
+        {{- include "rig.waitForElasticsearch" . | nindent 8 }}
+      containers:
+        - name: cleanup-coverage
+          image: {{ .Values.image.python | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          workingDir: {{ include "rig.workdir" . }}
+          securityContext:
+            {{- include "rig.securityContext" . | nindent 12 }}
+          env:
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: C_REPORT_FILE
+              value: {{ .Values.churnRig.reportFilePath | quote }}
+            - name: C_INGEST_WAIT_MINUTES
+              value: {{ .Values.cleanupCoverage.ingestWaitMinutes | int64 | quote }}
+            - name: C_LEAK_SECONDS
+              value: {{ .Values.cleanupCoverage.leakSeconds | int64 | quote }}
+            - name: C_ES_URL
+              value: {{ include "rig.esUrl" . | quote }}
+            - name: C_ES_USER
+              value: {{ .Values.credentials.harnessEsUser | quote }}
+            - name: C_ES_PASSWORD_FILE
+              value: {{ printf "/secrets/%s" .Values.credentials.keys.esPassword | quote }}
+            - name: C_ES_CA
+              value: {{ if include "rig.hasEsCa" . }}"/es-ca-cert/ca.crt"{{ else }}""{{ end }}
+            - name: C_REPOSITORY
+              value: {{ .Values.cleanupCoverage.repository | quote }}
+            - name: C_DATA_STREAM
+              value: {{ .Values.cleanupCoverage.dataStream | quote }}
+            - name: C_WORKING_CLIENT
+              value: {{ .Values.cleanupCoverage.workingClient | quote }}
+            - name: C_ENDPOINT
+              value: {{ .Values.cleanupCoverage.endpoint | quote }}
+            - name: C_REGION
+              value: {{ .Values.cleanupCoverage.region | quote }}
+            - name: C_BUCKET
+              value: {{ .Values.cleanupCoverage.bucket | quote }}
+            - name: C_PREFIX
+              value: {{ .Values.cleanupCoverage.prefix | quote }}
+            - name: C_CREDENTIALS
+              value: {{ printf "/secrets/%s" .Values.credentials.keys.credentialsJson | quote }}
+            - name: C_LEDGER
+              value: {{ .Values.churnRig.ledgerFilePath | quote }}
+            - name: C_OUT
+              value: {{ .Values.cleanupCoverage.outPath | quote }}
+            - name: C_DRAIN
+              value: {{ .Values.cleanupCoverage.drainSeconds | int64 | quote }}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              echo "waiting for the load generator to finish its fixed ingest"
+              i=0
+              until [ -f "$C_REPORT_FILE" ] && tail -n 1 "$C_REPORT_FILE" | grep -q '"complete": true'; do
+                i=$((i + 1))
+                if [ "$i" -gt "$C_INGEST_WAIT_MINUTES" ]; then
+                  echo "ingest did not complete in time" >&2
+                  exit 2
+                fi
+                sleep 60
+              done
+              echo "ingest complete; waiting ${C_LEAK_SECONDS}s more for retention to strand blobs"
+              sleep "$C_LEAK_SECONDS"
+              set -- --elasticsearch "$C_ES_URL" --user "$C_ES_USER"
+              set -- "$@" --password-file "$C_ES_PASSWORD_FILE"
+              if [ -n "$C_ES_CA" ]; then set -- "$@" --ca-cert "$C_ES_CA"; fi
+              set -- "$@" --repository "$C_REPOSITORY" --data-stream "$C_DATA_STREAM"
+              set -- "$@" --working-client "$C_WORKING_CLIENT"
+              set -- "$@" --endpoint "$C_ENDPOINT" --region "$C_REGION"
+              set -- "$@" --bucket "$C_BUCKET" --prefix "$C_PREFIX"
+              set -- "$@" --credentials "$C_CREDENTIALS" --ledger "$C_LEDGER"
+              set -- "$@" --out "$C_OUT" --drain "$C_DRAIN"
+              exec python3 cleanup_coverage_test.py "$@"
+          resources:
+            {{- toYaml .Values.qualify.resources | nindent 12 }}
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: state
+              mountPath: /state
+            - name: credentials
+              mountPath: /secrets
+              readOnly: true
+            {{- if include "rig.hasEsCa" . }}
+            {{- include "rig.esCaMount" . | nindent 12 }}
+            {{- end }}
+      volumes:
+        {{- include "rig.sourceVolumes" . | nindent 8 }}
+        - name: state
+          persistentVolumeClaim:
+            claimName: {{ include "rig.fullname" . }}-state
+        {{- include "rig.credentialVolumes" (dict "root" . "keys" (list .Values.credentials.keys.credentialsJson .Values.credentials.keys.esPassword)) | nindent 8 }}
+        {{- if include "rig.hasEsCa" . }}
+        {{- include "rig.esCaVolume" . | nindent 8 }}
+        {{- end }}
+{{- end }}

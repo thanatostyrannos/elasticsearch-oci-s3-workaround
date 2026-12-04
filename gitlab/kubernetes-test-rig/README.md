@@ -17,6 +17,7 @@ does not change what the tools do, only how they are deployed.
 | Job `<release>-churn-rig` | `snapshot_churn_rig.py run` | `churnRig` | n/a (runs once, for `churnRig.duration`) |
 | Job `<release>-qualify` | `reclaim_test_protocol.py` | `qualify` | **No.** Manual only. |
 | CronJob `<release>-audit` | `python3 -m generation_chain` | `auditCronJob` | **Yes.** Read-only. |
+| Job `<release>-cleanup-coverage` | `cleanup_coverage_test.py` | `cleanupCoverage` | **No.** Off by default; stops SLM/ILM and re-registers the repository. |
 | Job `<release>-teardown-hook` | `snapshot_churn_rig.py teardown` | `teardown` | runs on `helm uninstall` |
 | Job `<release>-<nameOverride>-teardown-manual` (suspended template) | same | `teardown.standalone` | triggered by hand |
 
