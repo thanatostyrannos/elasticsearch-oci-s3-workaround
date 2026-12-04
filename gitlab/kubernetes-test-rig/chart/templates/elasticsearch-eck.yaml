@@ -20,6 +20,10 @@ stringData:
   {{- if .Values.minio.enabled }}
   s3.client.default.access_key: {{ .Values.minio.rootUser | quote }}
   s3.client.default.secret_key: {{ .Values.minio.rootPassword | quote }}
+  {{- if .Values.elasticsearch.eck.legacyContentMd5Client }}
+  s3.client.md5.access_key: {{ .Values.minio.rootUser | quote }}
+  s3.client.md5.secret_key: {{ .Values.minio.rootPassword | quote }}
+  {{- end }}
   {{- end }}
   # The Oracle S3 compatibility client. Without these, a repository
   # registered with --s3-client oci silently talks to real AWS S3 and fails
@@ -61,6 +65,14 @@ spec:
         s3.client.default.endpoint: "http://{{ include "rig.fullname" . }}-minio.{{ include "rig.namespace" . }}.svc:9000"
         s3.client.default.protocol: http
         s3.client.default.path_style_access: true
+        {{- if .Values.elasticsearch.eck.legacyContentMd5Client }}
+        # Same MinIO, but sending Content-MD5 on DeleteObjects (9.5.6+).
+        # See elasticsearch.eck.legacyContentMd5Client in values.yaml.
+        s3.client.md5.endpoint: "http://{{ include "rig.fullname" . }}-minio.{{ include "rig.namespace" . }}.svc:9000"
+        s3.client.md5.protocol: http
+        s3.client.md5.path_style_access: true
+        s3.client.md5.legacy_content_md5: true
+        {{- end }}
         {{- end }}
 
         {{- if and .Values.elasticsearch.eck.ociNamespace .Values.elasticsearch.eck.ociRegion }}
