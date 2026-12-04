@@ -96,6 +96,10 @@ PACKAGED_FILES = (
     "snapshot_churn_rig.py",      # builds a leaking repository to test against
     # Ships because docs/testing-guide.md tells the reader
     # to use it. Same reason as the load generator above.
+    # Ship because the chart's cleanup-coverage Job runs the first, and the
+    # first imports the second.
+    "cleanup_coverage_test.py",   # measures what Elasticsearch's _cleanup removes
+    "cleanup_coverage.py",        # the before/after coverage table it writes
     ".gitlab-ci.yml",             # runs the audit on a schedule, the rig on demand
     "README.md",                  # how to run all of it
     "FACTS.md",                   # what was measured, and against what

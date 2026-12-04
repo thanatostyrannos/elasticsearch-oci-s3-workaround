@@ -17,9 +17,13 @@ metadata:
     {{- include "rig.labels" . | nindent 4 }}
 type: Opaque
 stringData:
-  {{- if .Values.minio.enabled }}
+  {{- if and .Values.minio.enabled (not .Values.minio.existingSecret) }}
   s3.client.default.access_key: {{ .Values.minio.rootUser | quote }}
   s3.client.default.secret_key: {{ .Values.minio.rootPassword | quote }}
+  {{- if .Values.elasticsearch.eck.legacyContentMd5Client }}
+  s3.client.md5.access_key: {{ .Values.minio.rootUser | quote }}
+  s3.client.md5.secret_key: {{ .Values.minio.rootPassword | quote }}
+  {{- end }}
   {{- end }}
   # The Oracle S3 compatibility client. Without these, a repository
   # registered with --s3-client oci silently talks to real AWS S3 and fails
@@ -44,6 +48,22 @@ spec:
         disabled: {{ .Values.elasticsearch.eck.disableTls }}
   secureSettings:
     - secretName: {{ include "rig.fullname" . }}-es-s3-secure-settings
+    {{- if and .Values.minio.enabled .Values.minio.existingSecret }}
+    # The MinIO root credential straight from the Secret created outside
+    # git, mapped onto the keystore names. Nothing of it is rendered here.
+    - secretName: {{ .Values.minio.existingSecret | quote }}
+      entries:
+        - key: root-user
+          path: s3.client.default.access_key
+        - key: root-password
+          path: s3.client.default.secret_key
+        {{- if .Values.elasticsearch.eck.legacyContentMd5Client }}
+        - key: root-user
+          path: s3.client.md5.access_key
+        - key: root-password
+          path: s3.client.md5.secret_key
+        {{- end }}
+    {{- end }}
   nodeSets:
     - name: default
       count: {{ .Values.elasticsearch.eck.nodeCount }}
@@ -61,6 +81,14 @@ spec:
         s3.client.default.endpoint: "http://{{ include "rig.fullname" . }}-minio.{{ include "rig.namespace" . }}.svc:9000"
         s3.client.default.protocol: http
         s3.client.default.path_style_access: true
+        {{- if .Values.elasticsearch.eck.legacyContentMd5Client }}
+        # Same MinIO, but sending Content-MD5 on DeleteObjects (9.5.6+).
+        # See elasticsearch.eck.legacyContentMd5Client in values.yaml.
+        s3.client.md5.endpoint: "http://{{ include "rig.fullname" . }}-minio.{{ include "rig.namespace" . }}.svc:9000"
+        s3.client.md5.protocol: http
+        s3.client.md5.path_style_access: true
+        s3.client.md5.legacy_content_md5: true
+        {{- end }}
         {{- end }}
 
         {{- if and .Values.elasticsearch.eck.ociNamespace .Values.elasticsearch.eck.ociRegion }}

@@ -102,6 +102,12 @@ spec:
             - {{ .Values.churnRig.retention | quote }}
             - --retention-check-interval
             - {{ .Values.churnRig.retentionCheckInterval | quote }}
+            {{- if .Values.churnRig.weeklySnapshotInterval }}
+            - --weekly-snapshot-interval
+            - {{ .Values.churnRig.weeklySnapshotInterval | quote }}
+            - --weekly-retention
+            - {{ .Values.churnRig.weeklyRetention | quote }}
+            {{- end }}
             {{- if .Values.churnRig.slmCron }}
             - --slm-cron
             - {{ .Values.churnRig.slmCron | quote }}
@@ -114,6 +120,12 @@ spec:
             # above one million in scientific notation ("1e+08"), which this
             # tool's argparse int() then refuses. int64 forces normal decimal.
             - {{ .Values.churnRig.docsPerSecond | int64 | quote }}
+            - --max-docs
+            - {{ .Values.churnRig.maxDocs | int64 | quote }}
+            {{- if .Values.churnRig.ledgerFilePath }}
+            - --ledger-file
+            - {{ .Values.churnRig.ledgerFilePath | quote }}
+            {{- end }}
             - --doc-bytes
             - {{ .Values.churnRig.docBytes | int64 | quote }}
             - --shards
@@ -122,6 +134,10 @@ spec:
             - {{ .Values.churnRig.rolloverMaxAge | quote }}
             - --rollover-max-docs
             - {{ .Values.churnRig.rolloverMaxDocs | int64 | quote }}
+            {{- if .Values.churnRig.coldMinAge }}
+            - --cold-min-age
+            - {{ .Values.churnRig.coldMinAge | quote }}
+            {{- end }}
             - --frozen-min-age
             - {{ .Values.churnRig.frozenMinAge | quote }}
             - --delete-min-age

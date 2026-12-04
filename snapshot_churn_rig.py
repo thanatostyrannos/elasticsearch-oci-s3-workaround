@@ -657,6 +657,8 @@ def names(prefix, data_stream=None):
         "data_stream": data_stream or (prefix + "-stream"),
         "slm": prefix + "-slm",
         "snap_prefix": prefix + "-snap-",
+        "slm_weekly": prefix + "-slm-weekly",
+        "snap_prefix_weekly": prefix + "-weekly-",
     }
 
 
@@ -732,6 +734,8 @@ def check_prefix_free(es, prefix, n):
         hits.append("ilm policy " + n["ilm"])
     if es.get_or_none(SLM_POLICY_PATH + n["slm"]):
         hits.append("slm policy " + n["slm"])
+    if es.get_or_none(SLM_POLICY_PATH + n["slm_weekly"]):
+        hits.append("slm policy " + n["slm_weekly"])
     if es.get_or_none(SNAPSHOT_PATH + n["repo"]):
         hits.append("snapshot repository " + n["repo"])
     if es.get_or_none(INDEX_TEMPLATE_PATH + n["template"]):
@@ -871,10 +875,16 @@ def cmd_setup(es, args, n, s3):
             args.retention_check_interval),
     }
     min_interval_secs = parse_duration(args.snapshot_interval)
+    min_interval_text = args.snapshot_interval
+    if args.weekly_snapshot_interval and (
+            parse_duration(args.weekly_snapshot_interval)
+            < min_interval_secs):
+        min_interval_secs = parse_duration(args.weekly_snapshot_interval)
+        min_interval_text = args.weekly_snapshot_interval
     prior_min = prior.get(SLM_MINIMUM_INTERVAL)
     effective_min = parse_duration(prior_min) if prior_min else 900
     if min_interval_secs < effective_min:
-        wanted[SLM_MINIMUM_INTERVAL] = args.snapshot_interval
+        wanted[SLM_MINIMUM_INTERVAL] = min_interval_text
 
     state = {
         "prefix": args.prefix,
@@ -886,6 +896,7 @@ def cmd_setup(es, args, n, s3):
         "bucket": args.bucket,
         "base_path": args.base_path or args.prefix,
         "slm_schedule": schedule,
+        "weekly_slm": bool(args.weekly_snapshot_interval),
     }
     write_state(args.state_file, state)
     log("state written to %s (teardown restores settings from it)"
@@ -927,6 +938,11 @@ def cmd_setup(es, args, n, s3):
         "hot": {"min_age": "0ms", "actions": {"rollover": {
             "max_age": args.rollover_max_age,
             "max_docs": args.rollover_max_docs}}},
+        **({"cold": {"min_age": args.cold_min_age, "actions": {
+            "searchable_snapshot": {
+                "snapshot_repository": n["repo"],
+                "force_merge_index": True}}}}
+           if args.cold_min_age else {}),
         "frozen": {"min_age": args.frozen_min_age, "actions": {
             "searchable_snapshot": {
                 "snapshot_repository": n["repo"],
@@ -934,10 +950,12 @@ def cmd_setup(es, args, n, s3):
         "delete": {"min_age": args.delete_min_age, "actions": {
             "delete": {"delete_searchable_snapshot": True}}},
     }}})
-    log("ilm policy %s: rollover(max_age=%s, max_docs=%d) -> frozen(%s) "
+    log("ilm policy %s: rollover(max_age=%s, max_docs=%d) -> %sfrozen(%s) "
         "-> delete(%s)" % (n["ilm"], args.rollover_max_age,
-                           args.rollover_max_docs, args.frozen_min_age,
-                           args.delete_min_age))
+                           args.rollover_max_docs,
+                           ("cold(%s, full copy) -> " % args.cold_min_age)
+                           if args.cold_min_age else "",
+                           args.frozen_min_age, args.delete_min_age))
 
     es.put(INDEX_TEMPLATE_PATH + n["template"], {
         "index_patterns": [n["data_stream"] + "*"],
@@ -963,6 +981,25 @@ def cmd_setup(es, args, n, s3):
     log("slm policy %s: schedule=%s retention=%s (checked on cron %s)"
         % (n["slm"], schedule, args.retention,
            wanted[SLM_RETENTION_SCHEDULE]))
+
+    if args.weekly_snapshot_interval:
+        # A second policy on the same repository, standing in for the
+        # weekly snapshots production keeps beside the dailies. Its own
+        # name prefix keeps the two populations apart in every report.
+        weekly_schedule = slm_schedule(
+            version, args.weekly_snapshot_interval, None)
+        es.put(SLM_POLICY_PATH + n["slm_weekly"], {
+            "schedule": weekly_schedule,
+            "name": "<" + n["snap_prefix_weekly"]
+                    + "{now/s{yyyyMMdd-HHmmss|UTC}}>",
+            "repository": n["repo"],
+            "config": {"indices": [n["data_stream"]],
+                       "ignore_unavailable": True,
+                       "include_global_state": False,
+                       "partial": True},
+            "retention": {"expire_after": args.weekly_retention}})
+        log("slm policy %s: schedule=%s retention=%s"
+            % (n["slm_weekly"], weekly_schedule, args.weekly_retention))
     return state
 
 
@@ -1191,6 +1228,17 @@ class RunState:
         self.milestones = {}
         self.cadence_memory = {}
         self.seen_backing = set()
+        # Documents Elasticsearch acknowledged, per backing index. With
+        # --max-docs this is the known, fixed population every later
+        # deletion is checked against.
+        self.accepted_by_index = collections.Counter()
+        self.ledger = (open(args.ledger_file, "a", encoding="utf-8")
+                       if getattr(args, "ledger_file", None) else None)
+
+    @property
+    def ingest_complete(self):
+        limit = getattr(self.args, "max_docs", 0) or 0
+        return limit > 0 and self.seq >= limit
 
     @property
     def elapsed(self):
@@ -1199,6 +1247,10 @@ class RunState:
     def ingest(self):
         """One second of documents, counted whether or not they land."""
         rate = self.args.docs_per_second
+        limit = getattr(self.args, "max_docs", 0) or 0
+        if limit > 0:
+            rate = max(0, min(rate, limit - self.seq))
+        first = self.seq + 1
         lines = []
         for _ in range(rate):
             self.seq += 1
@@ -1215,9 +1267,22 @@ class RunState:
             log("bulk failed: %s" % e)
             return
         self.docs_sent += rate
-        if resp.get("errors"):
-            self.bulk_errors += sum(1 for item in resp["items"]
-                                    if item["create"].get("status", 201) >= 300)
+        accepted = collections.Counter()
+        rejected = []
+        for offset, item in enumerate(resp.get("items", [])):
+            create = item.get("create", {})
+            if create.get("status", 201) >= 300:
+                rejected.append(first + offset)
+            else:
+                accepted[create.get("_index", "?")] += 1
+        self.bulk_errors += len(rejected)
+        self.accepted_by_index.update(accepted)
+        if self.ledger:
+            self.ledger.write(json.dumps({
+                "at": now_iso(), "seq_first": first, "seq_last": self.seq,
+                "accepted_by_index": dict(accepted),
+                "rejected_seqs": rejected}) + "\n")
+            self.ledger.flush()
 
     def note_backing_index_loss(self, rep):
         """Mark the report when a backing index this run saw has gone.
@@ -1254,7 +1319,13 @@ class RunState:
         """Write one report to stdout and append it to the report file."""
         rep["elapsed_s"] = round(self.elapsed, 1)
         rep["ingest"] = {"docs_sent": self.docs_sent,
-                         "bulk_errors": self.bulk_errors}
+                         "bulk_errors": self.bulk_errors,
+                         "docs_accepted": sum(
+                             self.accepted_by_index.values()),
+                         "accepted_by_index": dict(
+                             sorted(self.accepted_by_index.items())),
+                         "max_docs": getattr(self.args, "max_docs", 0) or 0,
+                         "complete": self.ingest_complete}
         rep["milestones"] = {k: round(v, 1)
                              for k, v in sorted(self.milestones.items(),
                                                 key=lambda kv: kv[1])}
@@ -1322,6 +1393,9 @@ def delete_cluster_objects(es, args, n):
     """Remove exactly what this harness created on the cluster."""
     es.delete(SLM_POLICY_PATH + n["slm"])
     log("slm policy %s deleted" % n["slm"])
+    if es.get_or_none(SLM_POLICY_PATH + n["slm_weekly"]):
+        es.delete(SLM_POLICY_PATH + n["slm_weekly"])
+        log("slm policy %s deleted" % n["slm_weekly"])
 
     es.delete(DATA_STREAM_PATH + n["data_stream"])
     res = es.get_or_none(RESOLVE_PREFIX_PATH % args.prefix) or {}
@@ -1603,6 +1677,26 @@ def build_parser():
     r.add_argument("--docs-per-second", type=int, default=100,
                    help="ingest rate; drives how fast backing indices "
                         "fill and roll")
+    r.add_argument("--max-docs", type=int, default=0,
+                   help="stop ingesting once this many documents have been "
+                        "sent, so the run has a known, fixed population; "
+                        "0 means no limit. Reporting continues until "
+                        "--duration")
+    r.add_argument("--ledger-file", metavar="PATH",
+                   help="JSONL file recording every bulk request: its seq "
+                        "range, the documents accepted per backing index "
+                        "and any rejected seqs. With --max-docs it is the "
+                        "record later deletions are checked against")
+    r.add_argument("--weekly-snapshot-interval", default="",
+                   help="add a second SLM policy on the same repository, "
+                        "standing in for weekly snapshots beside the "
+                        "dailies; empty means no second policy")
+    r.add_argument("--weekly-retention", default="10m",
+                   help="expire_after for the second (weekly) SLM policy")
+    r.add_argument("--cold-min-age", default="",
+                   help="add a cold phase that mounts a FULL COPY "
+                        "searchable snapshot at this age, before the "
+                        "frozen partial mount; empty means no cold phase")
     r.add_argument("--doc-bytes", type=int, default=1024,
                    help="approximate payload size per document; drives "
                         "segment and snapshot sizes")
