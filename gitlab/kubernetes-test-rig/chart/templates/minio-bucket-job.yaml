@@ -76,12 +76,12 @@ spec:
             - name: MINIO_ROOT_USER
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "rig.fullname" . }}-minio-credentials
+                  name: {{ include "rig.minioSecretName" . }}
                   key: root-user
             - name: MINIO_ROOT_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "rig.fullname" . }}-minio-credentials
+                  name: {{ include "rig.minioSecretName" . }}
                   key: root-password
             # minio/mc runs as root by default and writes its alias config to
             # $HOME/.mc; point it at the emptyDir below instead of relaxing

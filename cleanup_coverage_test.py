@@ -104,11 +104,11 @@ def audit(args, label: str) -> Dict[str, str]:
            "--endpoint", args.endpoint, "--region", args.region,
            "--bucket", args.bucket, "--prefix", args.prefix,
            "--credentials", args.credentials,
-           "--manifest", manifest, "--classification", classification,
-           "--elasticsearch", args.elasticsearch,
-           "--es-repository", args.repository]
-    if args.ca_cert:
-        cmd += ["--es-ca-cert", args.ca_cert]
+           "--manifest", manifest, "--classification", classification]
+    # Bucket only. The audit's Elasticsearch corroboration needs a
+    # read-only credential in creds.json; this test reads the repository's
+    # own index-N, which is what _cleanup itself trusts, so creds.json only
+    # needs its "s3" section.
     with open(report, "w", encoding="utf-8") as out:
         rc = subprocess.run(cmd, cwd=ROOT, stdout=out,  # nosec B603
                             stderr=subprocess.STDOUT).returncode

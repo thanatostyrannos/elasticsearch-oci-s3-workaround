@@ -34,6 +34,19 @@ this chart creates from values.credentials.*, or an operator-supplied one.
 {{- end -}}
 
 {{/*
+The MinIO root credential Secret: minio.existingSecret when set (keys
+root-user and root-password, created outside git), else the one this chart
+renders from minio.rootUser / minio.rootPassword.
+*/}}
+{{- define "rig.minioSecretName" -}}
+{{- if .Values.minio.existingSecret -}}
+{{- .Values.minio.existingSecret -}}
+{{- else -}}
+{{- include "rig.fullname" . }}-minio-credentials
+{{- end -}}
+{{- end -}}
+
+{{/*
 The Elasticsearch endpoint every tool points at: the external URL, or the
 in-cluster ECK service when elasticsearch.external is false. The ECK service
 speaks https unless elasticsearch.eck.disableTls is true.

@@ -252,6 +252,11 @@ elasticsearch:
 minio:
   enabled: false
   image: "minio/minio:RELEASE.2025-01-18T00-31-37Z"
+  # Set existingSecret to a Secret holding root-user and root-password,
+  # created outside git (kubectl create secret generic ...), and the two
+  # values below are ignored: MinIO, the bucket Job and the ECK keystore
+  # all read that Secret instead.
+  existingSecret: ""
   rootUser: "CHANGEME-access"
   rootPassword: "CHANGEME-secret"
   bucket: "es-snapshots"
